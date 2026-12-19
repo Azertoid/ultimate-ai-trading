@@ -1,0 +1,2 @@
+[console_scripts]
+utai = ultimate_ai.cli:main

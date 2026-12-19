@@ -1,0 +1,73 @@
+{
+  "database": "data/market_data.db",
+  "interval": "5m",
+  "lookback": "5d",
+  "refresh_seconds": 300,
+  "max_retries": 3,
+  "retry_backoff_seconds": 5,
+  "symbols": [
+    {	"symbol": "GC=F",
+ 	"provider": "yahoo_chart",
+       "interval": "5m"
+    },
+    {   "symbol": "SI=F",
+        "provider": "yahoo_chart",
+        "interval": "5m"
+    },
+    {
+      "symbol": "PL=F",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "CL=F",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "NG=F",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "^GSPC",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "^IXIC",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "^GDAXI",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "EURUSD=X",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "GBPUSD=X",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "USDJPY=X",
+      "provider": "yahoo_chart",
+      "interval": "5m"
+    },
+    {
+      "symbol": "BTCUSDT",
+      "provider": "binance_public",
+      "interval": "5m"
+    },
+    {
+      "symbol": "ETHUSDT",
+      "provider": "binance_public",
+      "interval": "5m"
+    }
+  ]
+}

@@ -60,12 +60,12 @@
       "interval": "5m"
     },
     {
-      "symbol": "BTCUSDT",
+      "symbol": "BTC-USD",
       "provider": "yahoo_chart",
       "interval": "5m"
     },
     {
-      "symbol": "ETHUSDT",
+      "symbol": "ETH-USD",
       "provider": "yahoo_chart",
       "interval": "5m"
     }

@@ -1,8 +1,10 @@
-﻿name: Ultimate AI - Cloud Market Updates
+name: Ultimate AI - Cloud Market Updates
 
-"on":
+on:
   schedule:
+    # Run every hour, at minute 17
     - cron: "17 * * * *"
+
   workflow_dispatch:
 
 permissions:
@@ -18,8 +20,10 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Checkout project
+      - name: Download project
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
 
       - name: Install Python
         uses: actions/setup-python@v5
@@ -29,10 +33,48 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
+
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+
+          if [ -f pyproject.toml ]; then
+            pip install -e .
+          fi
+
           pip install tzdata
 
+      - name: Diagnose Yahoo crypto access
+       run: |
+         python - <<'PY'
+         import urllib.request
+
+         for symbol in ["BTC-USD", "ETH-USD"]:
+             url = (
+                 f"https://query1.finance.yahoo.com/v8/finance/chart/"
+                 f"{symbol}?range=5d&interval=5m"
+             )
+
+             request = urllib.request.Request(
+                 url,
+                 headers={"User-Agent": "Mozilla/5.0"}
+              )
+
+             try:
+                 response = urllib.request.urlopen(request, timeout=20)
+                 print(symbol, "HTTP", response.status)
+                 print(response.read(150).decode())
+             except Exception as error:
+                 print(symbol, "FAILED:", repr(error))
+         PY
+
       - name: Update market data
+        run: |
+          python -m ultimate_ai.market_updates --once
+
+      - name: Update market data
+        env:
+          PYTHONPATH: src
         run: |
           python -m ultimate_ai.market_updates --once
 
@@ -45,11 +87,13 @@ jobs:
           db = Path("data/market_data.db")
 
           if not db.exists():
-              raise SystemExit("Market database was not created")
+              raise SystemExit("Market database was not created!")
 
           connection = sqlite3.connect(db)
           connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
           connection.close()
+
+          print("Market database checkpoint completed.")
           PY
 
           git config user.name "Ultimate AI Market Bot"
@@ -60,4 +104,6 @@ jobs:
           if ! git diff --cached --quiet; then
             git commit -m "Automated market data update"
             git push
+          else
+            echo "No database changes to save."
           fi

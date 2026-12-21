@@ -61,12 +61,12 @@
     },
     {
       "symbol": "BTCUSDT",
-      "provider": "binance_public",
+      "provider": "yahoo_chart",
       "interval": "5m"
     },
     {
       "symbol": "ETHUSDT",
-      "provider": "binance_public",
+      "provider": "yahoo_chart",
       "interval": "5m"
     }
   ]

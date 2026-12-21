@@ -1,0 +1,63 @@
+﻿name: Ultimate AI - Cloud Market Updates
+
+"on":
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cloud-market-updates
+  cancel-in-progress: false
+
+jobs:
+  update-markets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          pip install tzdata
+
+      - name: Update market data
+        run: |
+          python -m ultimate_ai.market_updates --once
+
+      - name: Save database
+        run: |
+          python - <<'PY'
+          import sqlite3
+          from pathlib import Path
+
+          db = Path("data/market_data.db")
+
+          if not db.exists():
+              raise SystemExit("Market database was not created")
+
+          connection = sqlite3.connect(db)
+          connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+          connection.close()
+          PY
+
+          git config user.name "Ultimate AI Market Bot"
+          git config user.email "market-bot@users.noreply.github.com"
+
+          git add -f data/market_data.db
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Automated market data update"
+            git push
+          fi

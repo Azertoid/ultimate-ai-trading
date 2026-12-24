@@ -233,35 +233,151 @@ class MarketDataStore:
                 ORDER BY timestamp ASC LIMIT ?""", params).fetchall()
         return [dict(row) for row in rows]
 
-    def quality_report(self, symbol: str, interval: str, *, now: datetime | None = None) -> dict:
+    def quality_report(self, symbol: str, interval: str, *,
+                       now: datetime | None = None,
+                       max_age_seconds: float | None = None) -> dict:
+        """Validate stored rows and report gaps, staleness and source overlap.
+
+        Gap and timestamp-alignment findings are diagnostics, not proof of missing
+        data: market sessions and provider timestamp conventions vary.
+        """
         symbol, interval = symbol.strip().upper(), interval.lower()
         if interval not in _INTERVAL_SECONDS:
             raise ValueError(f"Unsupported interval: {interval}")
+        if max_age_seconds is not None and (
+                not isinstance(max_age_seconds, (int, float))
+                or not isfinite(float(max_age_seconds)) or max_age_seconds < 0):
+            raise ValueError("max_age_seconds must be a finite non-negative number")
+
         with self._connect() as db:
-            rows = db.execute("""SELECT timestamp,open,high,low,close,volume,source
+            rows = db.execute("""SELECT timestamp,open,high,low,close,volume,source,
+                                        currency,observation_status,retrieved_at
                 FROM market_bars WHERE symbol=? AND interval=? ORDER BY timestamp""",
                 (symbol, interval)).fetchall()
         if not rows:
             return {"symbol": symbol, "interval": interval, "bars": 0,
                     "status": "NO_DATA", "gaps": [], "invalid_rows": 0}
-        timestamps = [datetime.fromisoformat(row["timestamp"]) for row in rows]
+
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            raise ValueError("now must be timezone-aware")
+        now = now.astimezone(timezone.utc)
+
+        timestamps, invalid_rows = [], []
+        for index, row in enumerate(rows, start=1):
+            problems = []
+            try:
+                ts = datetime.fromisoformat(row["timestamp"])
+                if ts.tzinfo is None:
+                    problems.append("timestamp is timezone-naive")
+                else:
+                    ts = ts.astimezone(timezone.utc)
+                    if ts > now:
+                        problems.append("candle timestamp is in the future")
+                    else:
+                        timestamps.append(ts)
+            except (TypeError, ValueError):
+                problems.append("invalid timestamp")
+            try:
+                o, h, low, c, volume = (
+                    float(row["open"]), float(row["high"]), float(row["low"]),
+                    float(row["close"]), float(row["volume"]))
+                if not all(isfinite(v) for v in (o, h, low, c, volume)):
+                    problems.append("non-finite OHLCV value")
+                elif min(o, h, low, c) <= 0 or volume < 0:
+                    problems.append("non-positive price or negative volume")
+                elif h < max(o, c, low) or low > min(o, c, h):
+                    problems.append("invalid OHLC relationship")
+            except (TypeError, ValueError):
+                problems.append("non-numeric OHLCV value")
+            if not str(row["source"] or "").strip():
+                problems.append("empty source")
+            if not str(row["currency"] or "").strip():
+                problems.append("empty currency")
+            if row["observation_status"] not in {"historical", "delayed", "live"}:
+                problems.append("invalid observation status")
+            try:
+                retrieved = datetime.fromisoformat(row["retrieved_at"])
+                if retrieved.tzinfo is None:
+                    problems.append("retrieved_at is timezone-naive")
+                elif retrieved.astimezone(timezone.utc) > (
+                    datetime.now(timezone.utc) + timedelta(seconds=60)
+                ):
+                    problems.append("retrieved_at is in the future")
+            except (TypeError, ValueError):
+                problems.append("invalid retrieved_at")
+            if problems:
+                invalid_rows.append({"row": index, "problems": problems})
+
+        with self._connect() as db:
+            duplicate_groups = db.execute("""
+                SELECT timestamp, COUNT(DISTINCT source) AS source_count
+                FROM market_bars
+                WHERE symbol=? AND interval=?
+                GROUP BY timestamp HAVING COUNT(DISTINCT source) > 1
+                ORDER BY timestamp
+            """, (symbol, interval)).fetchall()
+
         seconds = _INTERVAL_SECONDS[interval]
+        timestamps.sort()
         gaps = []
         for previous, current in zip(timestamps, timestamps[1:]):
             delta = (current - previous).total_seconds()
             if delta > seconds * 1.5:
-                missing = max(0, int(delta // seconds) - 1)
-                gaps.append({"after": _utc_iso(previous), "before": _utc_iso(current),
-                             "elapsed_seconds": delta, "estimated_missing_intervals": missing,
-                             "note": "Potential gap; market closures may explain it."})
-        latest = timestamps[-1]
-        now = now or datetime.now(timezone.utc)
-        age_seconds = max(0.0, (now.astimezone(timezone.utc) - latest).total_seconds())
-        return {"symbol": symbol, "interval": interval, "bars": len(rows),
-                "first_timestamp": _utc_iso(timestamps[0]), "latest_timestamp": _utc_iso(latest),
-                "age_seconds": age_seconds, "observation_statuses": self._statuses(symbol, interval),
-                "potential_gap_count": len(gaps), "gaps": gaps,
-                "invalid_rows": 0, "status": "OK" if not gaps else "GAPS_REVIEW"}
+                gaps.append({
+                    "after": _utc_iso(previous), "before": _utc_iso(current),
+                    "elapsed_seconds": delta,
+                    "estimated_missing_intervals": max(0, int(delta // seconds) - 1),
+                    "classification": "POTENTIAL_GAP",
+                    "note": "Potential gap only; market closures, maintenance, "
+                            "provider outages or missing data may explain it."
+                })
+
+        offsets = [int(ts.timestamp()) % seconds for ts in timestamps]
+        offset_counts = {}
+        for offset in offsets:
+            offset_counts[offset] = offset_counts.get(offset, 0) + 1
+        common_offset = max(offset_counts, key=offset_counts.get) if offset_counts else None
+        misaligned = sum(offset != 0 for offset in offsets)
+        latest = timestamps[-1] if timestamps else None
+        age_seconds = max(0.0, (now - latest).total_seconds()) if latest else None
+        close_age_seconds = max(0.0, age_seconds - seconds) if age_seconds is not None else None
+        stale = (max_age_seconds is not None and age_seconds is not None
+                 and age_seconds > float(max_age_seconds))
+
+        if invalid_rows:
+            status = "INVALID_ROWS"
+        elif duplicate_groups:
+            status = "DUPLICATES_REVIEW"
+        elif stale:
+            status = "STALE"
+        elif gaps:
+            status = "GAPS_REVIEW"
+        else:
+            status = "OK"
+
+        return {
+            "symbol": symbol, "interval": interval, "bars": len(rows),
+            "first_timestamp": _utc_iso(timestamps[0]) if timestamps else None,
+            "latest_timestamp": _utc_iso(latest) if latest else None,
+            "age_seconds": age_seconds, "bar_close_age_seconds": close_age_seconds,
+            "max_age_seconds": max_age_seconds, "stale": stale,
+            "observation_statuses": self._statuses(symbol, interval),
+            "potential_gap_count": len(gaps), "gaps": gaps,
+            "invalid_rows": len(invalid_rows), "invalid_row_details": invalid_rows,
+            "duplicate_timestamp_groups": [
+                {"timestamp": r["timestamp"], "source_count": r["source_count"]}
+                for r in duplicate_groups],
+            "duplicate_timestamp_group_count": len(duplicate_groups),
+            "timestamp_alignment": {
+                "interval_seconds": seconds,
+                "aligned_to_utc_epoch": len(offsets) - misaligned,
+                "not_epoch_aligned": misaligned,
+                "most_common_offset_seconds": common_offset,
+                "note": "Informational only: provider timestamps may use a "
+                        "consistent non-epoch-aligned convention."},
+            "status": status
+        }
 
     def _statuses(self, symbol, interval):
         with self._connect() as db:

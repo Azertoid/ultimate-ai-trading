@@ -56,6 +56,54 @@ def test_quality_report_no_data(tmp_path):
     assert report["status"] == "NO_DATA"
 
 
+def test_quality_report_checks_staleness_only_when_threshold_is_supplied(tmp_path):
+    store = MarketDataStore(tmp_path / "market.db")
+    ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    store.ingest([candle(0, timestamp=ts)])
+    now = ts + timedelta(hours=3)
+    report = store.quality_report("XAUUSD", "1h", now=now)
+    assert report["stale"] is False
+    assert report["age_seconds"] == 10800
+    stale_report = store.quality_report(
+        "XAUUSD", "1h", now=now, max_age_seconds=3600)
+    assert stale_report["stale"] is True
+    assert stale_report["status"] == "STALE"
+
+
+def test_quality_report_detects_corrupt_rows_already_in_database(tmp_path):
+    store = MarketDataStore(tmp_path / "market.db")
+    store.ingest([candle(0)])
+    with store._connect() as db:
+        db.execute("UPDATE market_bars SET high=90 WHERE symbol='XAUUSD'")
+    report = store.quality_report("XAUUSD", "1h")
+    assert report["invalid_rows"] == 1
+    assert report["status"] == "INVALID_ROWS"
+    assert "invalid OHLC relationship" in report["invalid_row_details"][0]["problems"]
+
+
+def test_quality_report_reports_same_timestamp_from_multiple_sources(tmp_path):
+    store = MarketDataStore(tmp_path / "market.db")
+    store.ingest([candle(0, source="provider-a"), candle(0, source="provider-b")])
+    report = store.quality_report("XAUUSD", "1h")
+    assert report["duplicate_timestamp_group_count"] == 1
+    assert report["status"] == "DUPLICATES_REVIEW"
+
+
+def test_quality_report_alignment_is_diagnostic_not_invalid(tmp_path):
+    store = MarketDataStore(tmp_path / "market.db")
+    ts = datetime(2026, 1, 1, 0, 2, 17, tzinfo=timezone.utc)
+    store.ingest([candle(0, timestamp=ts)])
+    report = store.quality_report("XAUUSD", "1h")
+    assert report["timestamp_alignment"]["not_epoch_aligned"] == 1
+    assert report["invalid_rows"] == 0
+
+
+def test_quality_report_rejects_naive_now(tmp_path):
+    store = MarketDataStore(tmp_path / "market.db")
+    store.ingest([candle(0)])
+    with pytest.raises(ValueError):
+        store.quality_report("XAUUSD", "1h", now=datetime(2026, 1, 1))
+
 def test_csv_import_with_local_timezone_and_bad_row(tmp_path):
     csv_path = tmp_path / "prices.csv"
     csv_path.write_text(
@@ -83,3 +131,51 @@ def test_limits_and_unknown_interval(tmp_path):
         store.get_bars("XAUUSD", "1h", limit=0)
     with pytest.raises(ValueError):
         store.quality_report("XAUUSD", "3m")
+def test_quality_report_detects_empty_persisted_currency(tmp_path):
+    store = MarketDataStore(tmp_path / "market.db")
+    store.ingest([candle(0)])
+
+    with store._connect() as db:
+        db.execute(
+            "UPDATE market_bars SET currency='' WHERE symbol='XAUUSD'"
+        )
+
+    report = store.quality_report("XAUUSD", "1h")
+
+    assert report["invalid_rows"] == 1
+    assert "empty currency" in report["invalid_row_details"][0]["problems"]
+
+
+def test_quality_report_detects_future_candle_timestamp(tmp_path):
+    store = MarketDataStore(tmp_path / "market.db")
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    store.ingest([candle(0, timestamp=now + timedelta(hours=1))])
+
+    report = store.quality_report("XAUUSD", "1h", now=now)
+
+    assert report["invalid_rows"] == 1
+    assert "candle timestamp is in the future" in (
+        report["invalid_row_details"][0]["problems"]
+    )
+    assert report["status"] == "INVALID_ROWS"
+
+
+def test_quality_report_detects_future_retrieved_at(tmp_path):
+    store = MarketDataStore(tmp_path / "market.db")
+    store.ingest([candle(0)])
+
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    with store._connect() as db:
+        db.execute(
+            "UPDATE market_bars SET retrieved_at=? WHERE symbol='XAUUSD'",
+            (future.isoformat(),)
+        )
+
+    report = store.quality_report("XAUUSD", "1h")
+
+    assert report["invalid_rows"] == 1
+    assert "retrieved_at is in the future" in (
+        report["invalid_row_details"][0]["problems"]
+    )
